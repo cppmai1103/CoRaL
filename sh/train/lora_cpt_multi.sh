@@ -21,6 +21,9 @@ set -eo pipefail
 # one GPU and ~64 GB per method:
 #   METHODS="avg5_50M_7languages rr5_50M_7languages" POOL_DIR=data/pilot_corpus_7languages ... \
 #     sbatch --gres=gpu:2 --mem=128G sh/train/lora_cpt_multi.sh
+# A run is METHOD or METHOD:LOSS_WEIGHTS:SELECTION -- quality-weighted loss by that score on
+# data/pilot_selected/<SELECTION>/documents.csv (sh/train/lora_cpt.sh), e.g.
+#   METHODS="wedu_50M_7languages:edu:random_50M_7languages wavg5_50M_7languages:avg5:random_50M_7languages"
 # Usually submitted by sh/pipelines/submit_lora_cpt_7languages.sh with GPUS_PER_JOB=2.
 # Logs: job-<id>.out (this script) and job-<id>.<method>.out (one per run).
 
@@ -36,10 +39,13 @@ fi
 
 PIDS=()
 for i in "${!RUNS[@]}"; do
-  M=${RUNS[$i]}
+  IFS=: read -r M LW SEL <<< "${RUNS[$i]}"
+  RUN_ENV=(METHOD=$M CUDA_VISIBLE_DEVICES=${GPUS[$i]})
+  [ -n "$LW" ] && RUN_ENV+=(LOSS_WEIGHTS=$LW TRAIN_DATA=data/pilot_selected/${SEL:?$M: METHOD:LOSS_WEIGHTS:SELECTION}/documents.csv)
+  RUNS[$i]=$M
   LOG="job-${SLURM_JOB_ID}.${M}.out"
-  echo "  $M -> GPU ${GPUS[$i]}, log $LOG"
-  METHOD=$M CUDA_VISIBLE_DEVICES=${GPUS[$i]} bash sh/train/lora_cpt.sh > "$LOG" 2>&1 &
+  echo "  $M${LW:+ ($LW-weighted loss on $SEL)} -> GPU ${GPUS[$i]}, log $LOG"
+  env "${RUN_ENV[@]}" bash sh/train/lora_cpt.sh > "$LOG" 2>&1 &
   PIDS+=($!)
 done
 

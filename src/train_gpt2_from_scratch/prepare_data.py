@@ -87,8 +87,9 @@ def select_random(rows: list[dict], num_docs: int, seed: int, language: str) -> 
     return [rows[i] for i in chosen]
 
 
-def rank_all_by_score(rows: list[dict], scores: dict[str, float], language: str) -> list[dict]:
-    """Every pool document, best-scoring first; ties broken by doc_id.
+def rank_all_by_score(rows: list[dict], scores: dict[str, float], language: str,
+                      lowest_first: bool = False) -> list[dict]:
+    """Every pool document, best-scoring first (lowest_first: worst-scoring first); ties broken by doc_id.
 
     Every pool document must have a score: a partial scoring run would silently rank from a
     smaller pool than intended."""
@@ -96,7 +97,8 @@ def rank_all_by_score(rows: list[dict], scores: dict[str, float], language: str)
     if missing:
         raise ValueError(f"{language}: {missing} of {len(rows)} candidate documents have no rater score; "
                          f"score the whole pool with score_pool.py first")
-    return sorted(rows, key=lambda r: (-scores[r["doc_id"]], r["doc_id"]))
+    sign = 1 if lowest_first else -1
+    return sorted(rows, key=lambda r: (sign * scores[r["doc_id"]], r["doc_id"]))
 
 
 def select_top_score(rows: list[dict], scores: dict[str, float], num_docs: int, language: str) -> list[dict]:
@@ -146,13 +148,16 @@ def select_by_token_budget(ordered: list[dict], token_counts_with_eos: list[int]
 
 
 def select_round_robin(pool: list[dict], scores_by_dim: dict[str, dict[str, float]], per_dimension: int,
-                       target_tokens: int, tokenizer, language: str) -> tuple[list[dict], dict]:
+                       target_tokens: int, tokenizer, language: str,
+                       lowest_first: bool = False) -> tuple[list[dict], dict]:
     """Batches of the next `per_dimension` documents of every dimension's ranking (dimensions in the order of
     `scores_by_dim`), without documents already selected, until the running token count (with one EOS per
     document) reaches `target_tokens`. The last batch is kept whole, so the total can overshoot the target but
     never falls short of it; running out of pool first raises. Tokens are counted only for selected documents.
-    Returns (selected rows with tokens/selected_by/round, per-dimension contribution counts)."""
-    rankings = {dim: rank_all_by_score(pool, scores, f"{language}/{dim}") for dim, scores in scores_by_dim.items()}
+    Returns (selected rows with tokens/selected_by/round, per-dimension contribution counts).
+    lowest_first: walk every ranking from its worst-scoring document (the "worst ERPC" ablation)."""
+    rankings = {dim: rank_all_by_score(pool, scores, f"{language}/{dim}", lowest_first)
+                for dim, scores in scores_by_dim.items()}
     positions = {dim: 0 for dim in rankings}
     chosen: dict[str, dict] = {}   # doc_id -> selected row
     selected: list[dict] = []
@@ -354,6 +359,8 @@ def main():
                         help="round-robin only: one score_pool.py folder per dimension, in the order batches take them")
     parser.add_argument("--per-dimension", type=int, default=DEFAULT_PER_DIMENSION,
                         help="round-robin only: documents taken from each dimension's ranking per batch (default 5)")
+    parser.add_argument("--lowest-first", action="store_true",
+                        help="round-robin only: rank every dimension worst-first (the lowest-scored documents)")
     parser.add_argument("--compare-with", type=Path, default=Path("data/pilot_selected/random/summary.json"),
                         help="top-score only: Random-baseline summary.json for the token ratio column (skipped if missing)")
     parser.add_argument("--languages", nargs="+", default=None, help="Default: every <language>.csv in --pool-dir")
@@ -379,6 +386,8 @@ def main():
             raise SystemExit("--method round-robin needs --select-by tokens")
         if not args.scores_dirs or len(args.scores_dirs) < 2:
             raise SystemExit("--method round-robin needs --scores-dirs with at least two dimension folders")
+    elif args.lowest_first:
+        raise SystemExit("--lowest-first is only implemented for --method round-robin")
     if args.select_by == "tokens":
         if args.target_tokens is None:
             raise SystemExit("--target-tokens is required with --select-by tokens")
@@ -443,7 +452,8 @@ def main():
             elif args.method == "round-robin":
                 scores_by_dim = {dimension_name(d): load_scores(d / f"{language}.csv") for d in args.scores_dirs}
                 selected, contribution = select_round_robin(pool, scores_by_dim, args.per_dimension,
-                                                            args.target_tokens, tokenizer, language)
+                                                            args.target_tokens, tokenizer, language,
+                                                            args.lowest_first)
             else:  # tokens
                 if args.method == "random":
                     ordered = order_random_all(pool, args.seed, language)

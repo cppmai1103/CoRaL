@@ -28,6 +28,11 @@ set -eo pipefail
 # A smaller budget from a larger nested selection (its first part, as prepare_data.py would have selected it), trained
 # as its own run (shuffled, cosine): METHOD=avg5_50M_7languages BUDGET=10M POOL_DIR=data/pilot_corpus_7languages \
 #   sbatch sh/train/lora_cpt.sh   -> checkpoints/lora_cpt/<model>/avg5_50M_7languages_budget10M_ep1_seed42/
+# Quality-weighted loss (docs/05_loss.md) on another selection: LOSS_WEIGHTS=edu|cult|avg4|avg5 with TRAIN_DATA and
+# SCORES_ROOT, e.g. METHOD=wavg5_50M_7languages LOSS_WEIGHTS=avg5 SCORES_ROOT=data/pilot_scores_7languages \
+#   TRAIN_DATA=data/pilot_selected/random_50M_7languages/documents.csv POOL_DIR=data/pilot_corpus_7languages sbatch ...
+# Weighted-loss runs can use several GPUs of the node (data parallel, same updates, ~N x faster):
+#   NPROC=2 ... sbatch --gres=gpu:2 --mem=128G sh/train/lora_cpt.sh
 
 METHOD="${METHOD:-random_20M}"
 MODEL="${MODEL:-google/gemma-3-270m}"
@@ -43,6 +48,11 @@ POOL_DIR="${POOL_DIR:-}"               # default data/pilot_corpus (validation/t
 SEQ_LEN="${SEQ_LEN:-}"                 # default 1024
 WEIGHT_DECAY="${WEIGHT_DECAY:-}"       # default 0.0
 EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-}" # default 8; lower it with long sequences (Gemma's 262k-vocab logits)
+LOSS_WEIGHTS="${LOSS_WEIGHTS:-}"       # default: ordinary unweighted loss
+SCORES_ROOT="${SCORES_ROOT:-}"         # default data/pilot_scores (rater scores for LOSS_WEIGHTS)
+NPROC="${NPROC:-1}"                    # GPUs for this run (>1: torchrun; ordinary training only, not LOSS_WEIGHTS)
+SAVE_CHECKPOINTS="${SAVE_CHECKPOINTS:-}" # N: also save the model at N evenly spaced points (<run>/checkpoints/)
+EVALS_PER_EPOCH="${EVALS_PER_EPOCH:-}"   # default 2; N+1 validates at the same steps as the checkpoints
 ARGS=(--model "$MODEL" --epochs "$EPOCHS" --seed "$SEED" --lora-r "$LORA_R" --lora-alpha "$LORA_ALPHA" --lr "$LR"
       --micro-batch-size "$MICRO_BATCH_SIZE")
 [ -n "$SEQ_LEN" ] && ARGS+=(--seq-len "$SEQ_LEN")
@@ -52,11 +62,15 @@ ARGS=(--model "$MODEL" --epochs "$EPOCHS" --seed "$SEED" --lora-r "$LORA_R" --lo
 [ -n "$BUDGET" ] && ARGS+=(--budget "$BUDGET")
 [ -n "$TRAIN_DATA" ] && ARGS+=(--train-data "$TRAIN_DATA")
 [ -n "$POOL_DIR" ] && ARGS+=(--pool-dir "$POOL_DIR")
+[ -n "$LOSS_WEIGHTS" ] && ARGS+=(--loss-weights "$LOSS_WEIGHTS")
+[ -n "$SCORES_ROOT" ] && ARGS+=(--scores-root "$SCORES_ROOT")
+[ -n "$SAVE_CHECKPOINTS" ] && ARGS+=(--save-checkpoints "$SAVE_CHECKPOINTS")
+[ -n "$EVALS_PER_EPOCH" ] && ARGS+=(--evals-per-epoch "$EVALS_PER_EPOCH")
 if [ "$METHOD" = "base" ]; then ARGS+=(--eval-base-only); else ARGS+=(--method "$METHOD"); fi
 ENVIRONMENT_NAME="sea-rater"
 
 cd "$SLURM_SUBMIT_DIR"
-echo "Working directory: $(pwd) | METHOD=$METHOD${BUDGET:+ | BUDGET=$BUDGET} | MODEL=$MODEL | LoRA r=$LORA_R alpha=$LORA_ALPHA | LR=$LR | EPOCHS=$EPOCHS | SEED=$SEED"
+echo "Working directory: $(pwd) | METHOD=$METHOD${BUDGET:+ | BUDGET=$BUDGET}${LOSS_WEIGHTS:+ | LOSS_WEIGHTS=$LOSS_WEIGHTS on $TRAIN_DATA} | MODEL=$MODEL | LoRA r=$LORA_R alpha=$LORA_ALPHA | LR=$LR | EPOCHS=$EPOCHS | SEED=$SEED"
 
 source /apps/local/anaconda3/etc/profile.d/conda.sh
 conda activate ${ENVIRONMENT_NAME}
@@ -75,17 +89,22 @@ python -c "import torch, peft; print('torch', torch.__version__, '| peft', peft.
 # Fail fast on a bad GPU instead of tokenising for an hour first: some nodes hand out GPUs the driver cannot reach
 # (gpu-05, gpu-51), and without device isolation another job's process can already sit on the assigned GPU.
 MIN_FREE_GIB="${MIN_FREE_GIB:-30}"
-python - "$MIN_FREE_GIB" <<'EOF'
+python - "$MIN_FREE_GIB" "$NPROC" <<'EOF'
 import os, socket, sys, torch
 where = f"{socket.gethostname()} CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}"
-if not torch.cuda.is_available():
-    sys.exit(f"ERROR: no usable GPU on {where} -- resubmit with this node in --exclude")
-free = torch.cuda.mem_get_info()[0] / 2**30
-print(f"GPU check: {where}, {free:.1f} GiB free", flush=True)
-if free < float(sys.argv[1]):
-    sys.exit(f"ERROR: only {free:.1f} GiB free on {where} (another process is using it); need {sys.argv[1]} GiB")
+if torch.cuda.device_count() < int(sys.argv[2]):
+    sys.exit(f"ERROR: {torch.cuda.device_count()} usable GPU(s) on {where}, need {sys.argv[2]} -- resubmit with this node in --exclude")
+for i in range(int(sys.argv[2])):
+    free = torch.cuda.mem_get_info(i)[0] / 2**30
+    print(f"GPU check: {where} #{i}, {free:.1f} GiB free", flush=True)
+    if free < float(sys.argv[1]):
+        sys.exit(f"ERROR: only {free:.1f} GiB free on {where} #{i} (another process is using it); need {sys.argv[1]} GiB")
 EOF
 
-python -m src.train_gpt2_from_scratch.continue_pretrain_lora "${ARGS[@]}" --device cuda
+if [ "$NPROC" -gt 1 ]; then
+  torchrun --standalone --nproc_per_node "$NPROC" -m src.train_gpt2_from_scratch.continue_pretrain_lora "${ARGS[@]}" --device cuda
+else
+  python -m src.train_gpt2_from_scratch.continue_pretrain_lora "${ARGS[@]}" --device cuda
+fi
 
 echo "Done: METHOD=$METHOD"

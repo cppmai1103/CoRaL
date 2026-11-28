@@ -38,9 +38,10 @@ OUT_PREFIX="${OUT_PREFIX-llm_}"         # output: data/pilot_selected/<OUT_PREFI
 OUT_SUFFIX="${OUT_SUFFIX:-}"
 SELECT_RANDOM="${SELECT_RANDOM:-0}"     # 1: also select random_<BUDGET><OUT_SUFFIX> from POOL_DIR (seed 42)
 COMPARE_RATERS="${COMPARE_RATERS:-1}"   # 1: LLM-label vs human-label rater comparison (step 1)
+COMBINE="${COMBINE:-1}"                 # 0: keep the existing avg4_mean/avg5_mean (step 2), e.g. while a job reads them
 ROUND_ROBIN="${ROUND_ROBIN:-0}"         # 1: also rr<PER_DIMENSION>: per batch the next PER_DIMENSION top documents of
 PER_DIMENSION="${PER_DIMENSION:-5}"     #    each dimension (edu, prof, reas, clean, cult), duplicates dropped
-TOP_METHODS="${TOP_METHODS:-edu:educational_value_mean avg4:avg4_mean avg5:avg5_mean}"   # <method>:<scores folder> pairs, top-score each
+TOP_METHODS="${TOP_METHODS-edu:educational_value_mean avg4:avg4_mean avg5:avg5_mean}"   # <method>:<scores folder> pairs, top-score each (set but empty: none)
 RANDOM_DIR="data/pilot_selected/random_${BUDGET}${OUT_SUFFIX}"
 DIMS4="educational_value reasoning professionalism cleanliness"
 DIMS5="$DIMS4 cultural_nuances"
@@ -76,11 +77,13 @@ if [ "$COMPARE_RATERS" = 1 ]; then
     --output checkpoints/rater_llm/rater_comparison.md
 fi
 
-echo "=== 2. combine dimensions ==="
-DIRS4=""; for D in $DIMS4; do DIRS4="$DIRS4 $SCORES_ROOT/${D}_mean"; done
-DIRS5=""; for D in $DIMS5; do DIRS5="$DIRS5 $SCORES_ROOT/${D}_mean"; done
-python -m src.train_gpt2_from_scratch.combine_scores --scores-dirs $DIRS4 --output-dir "$SCORES_ROOT/avg4_mean"
-python -m src.train_gpt2_from_scratch.combine_scores --scores-dirs $DIRS5 --output-dir "$SCORES_ROOT/avg5_mean"
+if [ "$COMBINE" = 1 ]; then
+  echo "=== 2. combine dimensions ==="
+  DIRS4=""; for D in $DIMS4; do DIRS4="$DIRS4 $SCORES_ROOT/${D}_mean"; done
+  DIRS5=""; for D in $DIMS5; do DIRS5="$DIRS5 $SCORES_ROOT/${D}_mean"; done
+  python -m src.train_gpt2_from_scratch.combine_scores --scores-dirs $DIRS4 --output-dir "$SCORES_ROOT/avg4_mean"
+  python -m src.train_gpt2_from_scratch.combine_scores --scores-dirs $DIRS5 --output-dir "$SCORES_ROOT/avg5_mean"
+fi
 
 if [ "$SELECT_RANDOM" = 1 ]; then
   echo "=== 3a. random baseline, $TARGET_TOKENS tokens per language -> $RANDOM_DIR ==="

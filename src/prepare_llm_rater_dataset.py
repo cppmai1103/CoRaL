@@ -54,7 +54,7 @@ else:
     from extract_llm_scores import DIMENSIONS, content_hash, match_records
 
 FILE_PREFIX_TO_LANGUAGE = {"fil": "fil", "indo": "indo", "ind": "indo", "khm": "khmer", "zsm": "malay",
-                           "msa": "malay", "malay": "malay", "tha": "thai", "vie": "vie"}
+                           "msa": "malay", "malay": "malay", "tha": "thai", "vie": "vie", "mya": "burmese"}
 
 
 def language_of_file(path: Path) -> str | None:

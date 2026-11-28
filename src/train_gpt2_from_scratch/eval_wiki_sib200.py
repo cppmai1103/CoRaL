@@ -502,11 +502,11 @@ def write_predictions(path: Path, model_id: str, training_seed, dataset: str, da
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["model_id", "training_seed", "dataset", "dataset_revision", "language", "example_id",
-                         "original_split", "topic", "source_url", "nll_sum", "valid_target_tokens"])
+                         "original_split", "topic", "source_url", "nll_sum", "valid_target_tokens", "text_bytes"])
         for r in records:
             writer.writerow([model_id, training_seed, dataset, dataset_revision, r["language"], r["example_id"],
                             r["original_split"], r["topic"], r["source_url"],
-                            f"{r['nll_sum']:.6f}", r["valid_target_tokens"]])
+                            f"{r['nll_sum']:.6f}", r["valid_target_tokens"], r.get("text_bytes", "")])
 
 
 def group_loss(records: list[dict]) -> dict:
@@ -520,13 +520,43 @@ def group_loss(records: list[dict]) -> dict:
            "bits_per_byte": s / math.log(2) / n_bytes if n_bytes else float("nan")}
 
 
+NORMALIZE_TEXT = False   # --normalize-text: held-out text normalized like the training data (paper, Appendix C)
+_ZAWGYI_FIX = None
+
+
+def normalize_text(dataset: str, language: str, text: str) -> str:
+    """With --normalize-text, normalize a held-out text like the training data (paper, Appendix C): remove zero-width
+    spaces (U+200B; the FineWeb2 training pool has none, while e.g. Khmer Wikipedia has ~34 per 1,000 characters) and
+    convert NTREX-128 Burmese, which is Zawgyi-encoded, to Unicode with the same conversion as the training pool
+    (encode.fix_row). Without the flag, the text is returned unchanged."""
+    global _ZAWGYI_FIX
+    if not NORMALIZE_TEXT:
+        return text
+    if dataset == "ntrex" and language == "burmese":
+        if _ZAWGYI_FIX is None:
+            from myanmartools import ZawgyiDetector
+            try:
+                from .encode import fix_row
+            except ImportError:
+                from encode import fix_row
+            detector = ZawgyiDetector()
+            _ZAWGYI_FIX = lambda t: fix_row(t, detector)  # noqa: E731
+        text = _ZAWGYI_FIX(text)
+    return text.replace("​", "")
+
+
+def normalized(dataset: str, language: str, examples: list[dict]) -> list[dict]:
+    return [{**ex, "text": normalize_text(dataset, language, ex["text"])} for ex in examples]
+
+
 def run_wikipedia(model, tokenizer, model_id: str, training_seed, languages: list[str], seed: int,
                   num_samples: int, pilot_corpus_dir: Path, min_chars: int, device, use_bf16: bool,
                   seq_len: int, stride: int, max_chars: int, out_dir: Path, start_id: int | None = None,
                   cache_dir: Path | None = None) -> dict:
     per_language = {}
     for language in languages:
-        examples = load_wikipedia(language, seed, num_samples, pilot_corpus_dir, min_chars, cache_dir)
+        examples = normalized("wikipedia", language,
+                              load_wikipedia(language, seed, num_samples, pilot_corpus_dir, min_chars, cache_dir))
         records = []
         for ex in progress(examples, desc=f"wikipedia/{language}", unit="doc"):
             nll, n = score_document(model, tokenizer, ex["text"], device, use_bf16, seq_len, stride, max_chars,
@@ -558,7 +588,7 @@ def run_documents(dataset: str, examples_of, model, tokenizer, model_id: str, tr
     source, revision, unit = DOCUMENT_SOURCES[dataset]
     per_language = {}
     for language in languages:
-        examples = examples_of(language)
+        examples = normalized(dataset, language, examples_of(language))
         if not examples:
             print(f"  [{dataset}/{language}] not in {source}, skipped", flush=True)
             continue
@@ -746,7 +776,7 @@ def document_loaders(args) -> dict:
 
 
 def main():
-    global PROGRESS
+    global PROGRESS, NORMALIZE_TEXT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-dir", type=Path, nargs="+", default=[],
                         help="GPT-2 pilot run folders; the first entry (run dir, else model) is the baseline for loss_diff")
@@ -786,8 +816,12 @@ def main():
     parser.add_argument("--no-bf16", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--normalize-text", action="store_true",
+                        help="Normalize held-out text like the training data (paper, Appendix C): remove zero-width "
+                             "spaces everywhere and convert NTREX Burmese from Zawgyi to Unicode (encode.fix_row)")
     args = parser.parse_args()
 
+    NORMALIZE_TEXT = args.normalize_text
     PROGRESS = not args.no_progress
     use_bf16 = not args.no_bf16
     languages = args.languages or list(WIKIPEDIA_LANGUAGES)
